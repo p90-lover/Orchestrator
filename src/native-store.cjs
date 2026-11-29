@@ -1,5 +1,6 @@
 "use strict";
 
+const fs = require("node:fs");
 const path = require("node:path");
 const { Worker } = require("node:worker_threads");
 const failure = (code, message) => Object.assign(new Error(message), { code });
@@ -7,7 +8,10 @@ const failure = (code, message) => Object.assign(new Error(message), { code });
 async function openNativeStore({ dataRoot, maxPending = 128, startupTimeoutMs = 30000 } = {}) {
   if (typeof dataRoot !== "string" || !path.isAbsolute(dataRoot)) throw failure("INVALID_DATA_ROOT", "Choose an absolute native data directory");
   if (!Number.isInteger(maxPending) || maxPending < 1 || maxPending > 1024) throw failure("INVALID_CAPACITY", "Invalid storage request capacity");
-  const worker = new Worker(path.join(__dirname, "native-store-worker.cjs"), { workerData: { dataRoot } });
+  // The worker starts from its source text, not a path: inside an Electron asar
+  // archive a worker cannot be loaded from a file. It needs only Node built-ins.
+  const source = fs.readFileSync(path.join(__dirname, "native-store-worker.cjs"), "utf8");
+  const worker = new Worker(source, { eval: true, workerData: { dataRoot } });
   const exited = new Promise(resolve => worker.once("exit", resolve));
   let sequence = 0, closed = false, closing = null;
   const pending = new Map();

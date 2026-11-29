@@ -3,9 +3,17 @@
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { openNativeStore } = require("./native-store.cjs");
-const { createTextBatcher } = require("./text-batcher.cjs");
+const { createTurnOutput } = require("./turn-output.cjs");
 
 const failure = (code, message) => Object.assign(new Error(message), { code });
+const DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
+
+function publicSession(row) {
+  let options = {};
+  try { options = JSON.parse(row.options || "{}"); } catch {}
+  return { id: row.id, workspaceId: row.workspace_id, harness: row.harness, root: row.root, name: row.name, state: row.state,
+    options, providerRef: row.provider_ref || "", createdAt: row.created_at, updatedAt: row.updated_at };
+}
 
 async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, maxActiveSessions = 8, flushDelayMs = 50 } = {}) {
   if (!Number.isInteger(maxActiveSessions) || maxActiveSessions < 1 || maxActiveSessions > 64) throw failure("INVALID_CAPACITY", "Invalid active session limit");
@@ -18,6 +26,9 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
   const waiting = new Set();
   const jobs = new Set();
   const listeners = new Set();
+  // Live approval waiters, keyed by session and request. Only the turn that
+  // asked can be answered; a decision for anything else is reported stale.
+  const decisions = new Map();
   let closed = false, shuttingDown = null;
 
   function checkOpen() { if (closed) throw failure("ENGINE_CLOSED", "Native engine is closed"); }
@@ -28,7 +39,7 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
       const id = [...waiting].find(candidate => !active.has(candidate));
       if (id === undefined) break;
       waiting.delete(id);
-      const slot = { controller: new AbortController(), turn: null, job: null };
+      const slot = { controller: new AbortController(), turn: null, job: null, output: null };
       active.set(id, slot);
       const job = runSession(id, slot).catch(() => notify(id)).finally(() => {
         if (active.get(id) === slot) active.delete(id);
@@ -41,7 +52,7 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
   }
   function schedule(id) { if (!closed) { waiting.add(id); dispatch(); } }
   async function runSession(id, slot) {
-    const session = await store.call("get", { id });
+    const session = publicSession(await store.call("get", { id }));
     const driver = available.get(session.harness);
     if (!driver) return;
     while (!closed && !slot.controller.signal.aborted) {
@@ -53,41 +64,68 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
         await store.call("settle", { id, turnId: accepted.id, state: "cancelled" });
         return;
       }
+      const signal = slot.controller.signal;
+      const live = () => !closed && !signal.aborted && active.get(id) === slot && slot.turn === accepted;
       let outputFailure = null;
-      const batcher = createTextBatcher({
-        onFlush: async combinedDelta => {
-          if (closed || active.get(id) !== slot || slot.turn !== accepted) {
-            throw failure("TURN_NOT_RUNNING", "Output belongs to an inactive turn");
-          }
-          const result = await store.call("append", { id, turnId: accepted.id, delta: combinedDelta });
+      const track = error => { outputFailure ??= error; throw error; };
+      const output = createTurnOutput({
+        delayMs: Math.min(Math.max(Number.isInteger(flushDelayMs) ? flushDelayMs : 50, 1), 100),
+        async write(record) {
+          if (!live() && record.type !== "steer") throw failure("TURN_NOT_RUNNING", "Output belongs to an inactive turn");
+          const turnId = accepted.id;
+          let result;
+          if (record.type === "text") result = await store.call("append", { id, turnId, delta: record.text, segment: record.segment });
+          else if (record.type === "item") result = await store.call("item", { id, turnId, ...record.item });
+          else if (record.type === "approval") result = await store.call("requestApproval", { id, turnId, ...record.request });
+          else if (record.type === "steer") result = await store.call("steer", { id, turnId, prompt: record.prompt, clientMessageId: record.clientMessageId });
+          else throw failure("INVALID_INPUT", "Unsupported output record");
           notify(id);
           return result;
         },
-        delayMs: Math.min(Math.max(Number.isInteger(flushDelayMs) ? flushDelayMs : 50, 1), 100),
-        maxBatchBytes: 16384,
-        maxBufferedBytes: 65536,
       });
-      const emitText = delta => {
-        if (closed || slot.controller.signal.aborted || active.get(id) !== slot || slot.turn !== accepted) {
-          return Promise.reject(failure("TURN_NOT_RUNNING", "Output belongs to an inactive turn"));
-        }
-        return batcher.append(delta).catch(error => {
-          outputFailure ??= error;
-          throw error;
+      slot.output = output;
+      const inactive = () => Promise.reject(failure("TURN_NOT_RUNNING", "Output belongs to an inactive turn"));
+      const emitText = (delta, segment = "") => live() ? output.text(delta, segment).catch(track) : inactive();
+      const emitItem = item => live() ? output.record({ type: "item", item }).catch(track) : inactive();
+      // The answer promise is registered before the request is stored, so a
+      // decision can never arrive before anyone is waiting for it. Storage
+      // failure or a stopped turn answers "cancel": an approval is never implied.
+      const requestApproval = request => {
+        if (!live()) return inactive();
+        const key = `${id}\0${request?.requestId}`;
+        if (decisions.has(key)) return Promise.reject(failure("DUPLICATE_REQUEST", "This approval request is already waiting"));
+        let finish;
+        const answer = new Promise(resolve => {
+          finish = value => {
+            if (decisions.get(key)?.finish === finish) decisions.delete(key);
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+          };
         });
+        const onAbort = () => finish({ decision: "cancel" });
+        decisions.set(key, { turnId: accepted.id, finish });
+        signal.addEventListener("abort", onAbort, { once: true });
+        output.record({ type: "approval", request }).then(entry => {
+          if (entry.state !== "pending") finish({ decision: entry.detail?.decision ?? "cancel", rationale: entry.detail?.rationale ?? "" });
+        }, error => { outputFailure ??= error; finish({ decision: "cancel" }); });
+        return answer;
+      };
+      const setProviderRef = async ref => {
+        const updated = await store.call("setProviderRef", { id, ref });
+        session.providerRef = updated.provider_ref;
       };
       try {
-        await driver.run({ session: { ...session }, turn: { ...accepted }, signal: slot.controller.signal, emitText });
-        await batcher.flush();
+        await driver.run({ session: { ...session, options: { ...session.options } }, turn: { ...accepted }, signal, emitText, emitItem, requestApproval, setProviderRef });
+        await output.flush();
         if (outputFailure) throw outputFailure;
-        await store.call("settle", { id, turnId: accepted.id, state: slot.controller.signal.aborted ? "cancelled" : "completed" });
+        await store.call("settle", { id, turnId: accepted.id, state: signal.aborted ? "cancelled" : "completed" });
       } catch (error) {
-        if (slot.controller.signal.aborted) {
-          await batcher.flush().catch(() => {});
-          await batcher.dispose();
+        if (signal.aborted) {
+          await output.flush().catch(() => {});
+          await output.dispose();
           await store.call("settle", { id, turnId: accepted.id, state: "cancelled" });
         } else {
-          await batcher.dispose();
+          await output.dispose();
           const isAmbiguous = Boolean(
             error?.uncertain ||
             error?.code === "UNCERTAIN" ||
@@ -111,36 +149,79 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
             });
           }
         }
-      } finally { slot.turn = null; notify(id); }
+      } finally {
+        for (const [key, waiter] of decisions) if (waiter.turnId === accepted.id) waiter.finish({ decision: "cancel" });
+        slot.turn = null; slot.output = null; notify(id);
+      }
     }
+  }
+  async function driverFor(id) {
+    const session = publicSession(await store.call("get", { id }));
+    const driver = available.get(session.harness);
+    if (!driver) throw failure("DRIVER_UNAVAILABLE", "Requested native driver is unavailable");
+    return { session, driver };
   }
 
   const engine = {
     capabilities() {
-      return { engine: "orchestrator-native", schemaVersion: 1, productionReady: false,
-        supported: ["sessions", "durable-turns", "deduplication", "queued-send", "text-output", "event-pages", "explicit-recovery", "cancellation"],
-        missing: ["live-harness-parity", "tool-approvals", "input-questions", "steering", "compaction", "offline-AO-import", "Coding-Tools-cutover"],
+      return { engine: "orchestrator-native", schemaVersion: 2, productionReady: false,
+        supported: ["sessions", "durable-turns", "deduplication", "queued-send", "text-output", "timeline-items", "tool-approvals",
+          "steering", "event-pages", "explicit-recovery", "cancellation", "thread-resume"],
+        missing: ["live-harness-parity", "input-questions", "compaction", "session-tool-leases", "offline-AO-import", "Coding-Tools-cutover"],
         drivers: [...available.keys()] };
     },
-    async createSession({ workspaceId, harness, root, name = "" }) {
+    async createSession({ workspaceId, harness, root, name = "", options = {} }) {
       checkOpen();
       if (!available.has(harness)) throw failure("DRIVER_UNAVAILABLE", "Requested native driver is unavailable");
       if (typeof root !== "string" || !path.isAbsolute(root)) throw failure("INVALID_ROOT", "Workspace root must be absolute");
-      return store.call("create", { id: randomUUID(), workspaceId, harness, root, name });
+      return publicSession(await store.call("create", { id: randomUUID(), workspaceId, harness, root, name, options }));
     },
+    async session(id) { checkOpen(); return publicSession(await store.call("get", { id })); },
     async send(id, prompt, clientMessageId) {
       checkOpen();
       const accepted = await store.call("enqueue", { id, prompt, clientMessageId, capacity: queueCapacity });
       if (accepted.state === "queued") schedule(id);
       return { turnId: accepted.id, state: accepted.state, duplicate: accepted.duplicate === true };
     },
+    // Adds input to the running turn. The text goes into the turn's own output
+    // lane, so it lands in the timeline after everything said before it.
+    async steer(id, turnId, prompt, clientMessageId) {
+      checkOpen();
+      const { driver } = await driverFor(id);
+      if (typeof driver.steer !== "function") throw failure("UNSUPPORTED", "This harness cannot take input during a turn");
+      const slot = active.get(id);
+      if (slot?.turn?.id !== turnId || !slot.output) throw failure("TURN_NOT_RUNNING", "Turn no longer accepts input");
+      const recorded = await slot.output.record({ type: "steer", prompt, clientMessageId }, { soft: true });
+      if (recorded.duplicate) return { turnId, steered: true, duplicate: true };
+      try { await driver.steer({ sessionId: id, turnId, prompt, clientMessageId }); }
+      catch (error) {
+        // Keep the text visible, but never as if the agent received it.
+        await store.call("markUndelivered", { id, key: recorded.key }).catch(() => {});
+        notify(id);
+        throw error;
+      }
+      notify(id);
+      return { turnId, steered: true, duplicate: false };
+    },
     async observe(id, turnId = null) {
       checkOpen();
       const value = await store.call("observe", { id, turnId });
       const selected = value.turn;
       return { sessionId: id, status: value.session.state, turnId: selected?.id ?? null, turnState: selected?.state ?? null,
-        answer: selected?.answer ?? "", error: selected?.error || null, needsInput: false,
-        recoveryRequired: value.session.state === "unknown", productionReady: false };
+        answer: selected?.answer ?? "", error: selected?.error || null, needsInput: value.pendingApprovals > 0,
+        pendingApprovals: value.pendingApprovals, recoveryRequired: value.session.state === "unknown", productionReady: false };
+    },
+    timeline(id, options = {}) { checkOpen(); return store.call("timeline", { ...options, id }); },
+    pendingApprovals(id) { checkOpen(); return store.call("pendingApprovals", { id }); },
+    async resolveApproval(id, requestId, { decision, rationale = "" } = {}) {
+      checkOpen();
+      if (!DECISIONS.has(decision)) throw failure("INVALID_INPUT", "Unsupported approval decision");
+      const result = await store.call("resolveApproval", { id, requestId, decision, rationale });
+      const waiter = decisions.get(`${id}\0${requestId}`);
+      const delivered = !result.stale && Boolean(waiter);
+      if (delivered) waiter.finish({ decision, rationale });
+      notify(id);
+      return { requestId, state: result.state, stale: result.stale === true, delivered };
     },
     async recover(id, turnId = null) {
       checkOpen();
@@ -169,8 +250,31 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
       notify(id);
       return { turnId: result.id, state: result.state };
     },
+    // Ends a chat: queued and unresolved turns are cancelled first so nothing
+    // starts while the running turn is being stopped.
+    async closeSession(id) {
+      checkOpen();
+      const { driver } = await driverFor(id);
+      waiting.delete(id);
+      const cancelled = await store.call("cancelPending", { id });
+      const slot = active.get(id);
+      if (slot?.turn) await engine.cancel(id, slot.turn.id);
+      waiting.delete(id);
+      await store.call("closeSession", { id });
+      await driver.release?.({ sessionId: id });
+      notify(id);
+      return { ok: true, cancelled: cancelled.count };
+    },
+    // Lets an idle session's harness process go. The next turn reattaches.
+    async release(id) {
+      checkOpen();
+      const { driver } = await driverFor(id);
+      if (active.get(id)?.turn) return { released: false };
+      await driver.release?.({ sessionId: id });
+      return { released: true };
+    },
     events(id, options = {}) { checkOpen(); return store.call("events", { ...options, id }); },
-    sessions(options = {}) { checkOpen(); return store.call("list", options); },
+    async sessions(options = {}) { checkOpen(); return (await store.call("list", options)).map(publicSession); },
     watch(listener) {
       checkOpen();
       if (typeof listener !== "function") throw failure("INVALID_LISTENER", "A listener function is required");
@@ -197,4 +301,4 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
   return Object.freeze(engine);
 }
 
-module.exports = { createNativeEngine };
+module.exports = { createNativeEngine, publicSession };

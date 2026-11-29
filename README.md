@@ -2,7 +2,7 @@
 
 An independently versioned orchestration handler and compatibility contract for Coding Tools.
 
-**Status: experimental native prototype, not a compatible AO replacement.** Version 0.2.0-alpha.2 hardens queued recovery, uncertain provider outcomes and bounded streaming in the independent core. It retains the read-only Codex protocol prototype and isolated compatibility-test MCP plugin. The version-1 handler still wraps the existing AO adapter. Production chat cutover and removal of AO are **not implemented**. See [the plugin guide](docs/native-plugin.md), [the design](docs/design.md) and [cutover requirements](docs/compatibility.md).
+**Status: experimental native engine, not a compatible AO replacement.** Version 0.3.0-alpha.1 adds what an opt-in Coding Tools chat needs: a bounded chat timeline, interactive approvals, steering, and a Codex app-server driver with persistent, resumable threads ([release notes](docs/releases/v0.3.0-alpha.1.md)). The version-1 handler still wraps the existing AO adapter, and AO stays the default engine. Production cutover and removal of AO are **not implemented**. See [the plugin guide](docs/native-plugin.md), [the design](docs/design.md) and [cutover requirements](docs/compatibility.md).
 
 ## Why a separate project?
 
@@ -18,7 +18,7 @@ const handler = createOrchestratorHandler({ runtime: existingAoAdapter });
 const sessionId = await handler.harness.spawn(launchOptions);
 ```
 
-The runtime must implement all 9 runtime methods and all 27 harness methods. Construction checks method availability before invoking anything. Forwarding preserves argument objects, receivers, exact return values, promises, synchronous errors and subscription cancellation functions. A handler is bound to one runtime; it never retries, replays, changes approval decisions or silently switches engines.
+The runtime must implement all 9 runtime methods and all 28 harness methods (Coding Tools added `openSshTerminal` in its SSH hosts release). Construction checks method availability before invoking anything. Forwarding preserves argument objects, receivers, exact return values, promises, synchronous errors and subscription cancellation functions. A handler is bound to one runtime; it never retries, replays, changes approval decisions or silently switches engines.
 
 `inspectRuntime()` reports **shape compatibility only**. A compatible shape is not behavioral certification. See the explicit release gates before using a different engine.
 
