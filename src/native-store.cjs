@@ -10,7 +10,8 @@ async function openNativeStore({ dataRoot, maxPending = 128, startupTimeoutMs = 
   if (!Number.isInteger(maxPending) || maxPending < 1 || maxPending > 1024) throw failure("INVALID_CAPACITY", "Invalid storage request capacity");
   // The worker starts from its source text, not a path: inside an Electron asar
   // archive a worker cannot be loaded from a file. It needs only Node built-ins.
-  const source = fs.readFileSync(path.join(__dirname, "native-store-worker.cjs"), "utf8");
+  // Read without blocking: a host may open the store on its UI thread.
+  const source = await fs.promises.readFile(path.join(__dirname, "native-store-worker.cjs"), "utf8");
   const worker = new Worker(source, { eval: true, workerData: { dataRoot } });
   const exited = new Promise(resolve => worker.once("exit", resolve));
   let sequence = 0, closed = false, closing = null;
