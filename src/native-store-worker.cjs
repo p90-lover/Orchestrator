@@ -314,6 +314,9 @@ const operations = {
   },
 };
 
+// Runs only as the store's worker. A host may load this file on its main thread
+// (to check that its modules load); there it does nothing.
+function start() {
 try {
   const root = workerData.dataRoot;
   if (typeof root !== "string" || !path.isAbsolute(root)) throw fail("INVALID_DATA_ROOT", "Native store requires an explicit absolute data directory");
@@ -400,3 +403,6 @@ try {
   parentPort.postMessage({ startupError: { code: error.code ?? "STORE_ERROR", message: error.message } });
   parentPort.close();
 }
+}
+
+if (parentPort) start();
