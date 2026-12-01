@@ -263,17 +263,17 @@ test("streaming text buffering flushes before terminal state and storage failure
 test("schema verification rejects unsupported or corrupt databases without mutating them", async t => {
   const { DatabaseSync } = require("node:sqlite");
 
-  // Case 1: Newer schema version (user_version = 2)
+  // Case 1: Newer schema version (user_version = 3)
   const rootUnsupported = directory(t);
   const dbUnsupported = new DatabaseSync(path.join(rootUnsupported, "orchestrator.sqlite"));
-  dbUnsupported.exec("PRAGMA user_version = 2");
+  dbUnsupported.exec("PRAGMA user_version = 3");
   dbUnsupported.close();
 
   await assert.rejects(openNativeStore({ dataRoot: rootUnsupported }), { code: "SCHEMA_UNSUPPORTED" });
 
   // Verify file was not mutated
   const verifyDb = new DatabaseSync(path.join(rootUnsupported, "orchestrator.sqlite"));
-  assert.equal(verifyDb.prepare("PRAGMA user_version").get().user_version, 2);
+  assert.equal(verifyDb.prepare("PRAGMA user_version").get().user_version, 3);
   verifyDb.close();
 
   // Case 2: Corrupt database file

@@ -32,8 +32,9 @@ function createCompatibilityPlugin({ scratchRoot, probe = runNativeProbe } = {})
     try {
       const result = name === "orchestrator_self_test" ? await probe({ scratchRoot }) : {
         engine: "orchestrator-native", version: VERSION, productionReady: false, aoRequiredForThisPlugin: false,
-        implemented: ["native-state-worker", "durable-turns", "deduplicated-queue", "bounded-event-pages", "explicit-recovery", "read-only-Codex-protocol-prototype"],
-        incomplete: ["full-harness-parity", "interactive-approvals", "history-migration", "Coding-Tools-engine-cutover", "AO-removal"] };
+        implemented: ["native-state-worker", "durable-turns", "deduplicated-queue", "bounded-event-pages", "chat-timeline", "explicit-recovery",
+          "Codex-app-server-driver", "interactive-approvals", "steering", "thread-resume"],
+        incomplete: ["full-harness-parity", "input-questions", "session-tool-leases", "history-migration", "Coding-Tools-engine-cutover", "AO-removal"] };
       return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, ...(result.passed === false ? { isError: true } : {}) } };
     } catch { return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Native compatibility test failed. Production state was not selected." }] } }; }
   };
