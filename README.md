@@ -2,7 +2,7 @@
 
 An independently versioned orchestration handler and compatibility contract for Coding Tools.
 
-**Status: experimental native engine, not a compatible AO replacement.** Version 0.3.0-alpha.1 adds what an opt-in Coding Tools chat needs: a bounded chat timeline, interactive approvals, steering, and a Codex app-server driver with persistent, resumable threads ([release notes](docs/releases/v0.3.0-alpha.1.md)). The version-1 handler still wraps the existing AO adapter, and AO stays the default engine. Production cutover and removal of AO are **not implemented**. See [the plugin guide](docs/native-plugin.md), [the design](docs/design.md) and [cutover requirements](docs/compatibility.md).
+**Status: experimental native engine, not a drop-in AO replacement.** Native chats have a bounded timeline, interactive approvals, steering, and a Codex app-server driver with persistent, resumable threads. Version 0.3.0-alpha.2 lets the host show and answer Codex questions in its existing chat UI ([release notes](docs/releases/v0.3.0-alpha.2.md)). The version-1 handler still wraps the existing AO adapter for legacy chats. See [the plugin guide](docs/native-plugin.md), [the design](docs/design.md) and [cutover requirements](docs/compatibility.md).
 
 ## Why a separate project?
 

@@ -7,6 +7,27 @@ const { createTurnOutput } = require("./turn-output.cjs");
 
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
+const INPUT_ACTIONS = new Set(["accept", "decline", "cancel"]);
+
+function validatedInput(fields, content = {}) {
+  if (!content || typeof content !== "object" || Array.isArray(content)) throw failure("INVALID_INPUT", "A question answer must be a form object");
+  const allowed = new Map();
+  for (const field of fields) {
+    allowed.set(field.key, field.type === "choice" ? new Set(field.options.map(option => option.value)) : null);
+    if (field.customKey) allowed.set(field.customKey, null);
+  }
+  let bytes = 0;
+  const pairs = Object.entries(content);
+  for (const [key, value] of pairs) {
+    if (!allowed.has(key) || typeof value !== "string" || !value.trim() || (allowed.get(key) && !allowed.get(key).has(value))) {
+      throw failure("INVALID_INPUT", "The answer does not match the agent's question");
+    }
+    const size = Buffer.byteLength(value);
+    bytes += size;
+    if (size > 8000 || bytes > 32000) throw failure("INVALID_INPUT", "The answer is too long");
+  }
+  return Object.fromEntries(pairs);
+}
 
 function publicSession(row) {
   let options = {};
@@ -39,7 +60,7 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
       const id = [...waiting].find(candidate => !active.has(candidate));
       if (id === undefined) break;
       waiting.delete(id);
-      const slot = { controller: new AbortController(), turn: null, job: null, output: null };
+      const slot = { controller: new AbortController(), turn: null, job: null, output: null, inputs: new Map() };
       active.set(id, slot);
       const job = runSession(id, slot).catch(() => notify(id)).finally(() => {
         if (active.get(id) === slot) active.delete(id);
@@ -113,12 +134,46 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
         }, error => { outputFailure ??= error; finish({ decision: "cancel" }); });
         return answer;
       };
+      async function requestInput({ requestId, fields, signal: requestSignal }) {
+        if (!live() || requestSignal?.aborted) return { action: "cancel" };
+        if (slot.inputs.has(requestId) || slot.inputs.size >= 8) throw failure("INPUT_LIMIT", "This turn cannot accept another question");
+        const result = Promise.withResolvers();
+        const input = { requestId, turnId: accepted.id, fields, createdAt: new Date().toISOString() };
+        const waiter = { input, visible: false, settle(value) {
+          if (slot.inputs.get(requestId) !== waiter) return false;
+          slot.inputs.delete(requestId);
+          result.resolve(value);
+          if (waiter.visible) notify(id);
+          return true;
+        } };
+        const cancel = () => waiter.settle(null);
+        slot.inputs.set(requestId, waiter);
+        signal.addEventListener("abort", cancel, { once: true });
+        requestSignal?.addEventListener("abort", cancel, { once: true });
+        try {
+          await output.flush();
+          if (slot.inputs.get(requestId) === waiter) {
+            waiter.visible = true;
+            notify(id);
+          }
+          const reply = await result.promise;
+          if (!reply || !live() || requestSignal?.aborted) return { action: "cancel" };
+          // The summary is durable, but the person's answer only goes to the live harness request.
+          await emitItem({ key: requestId, kind: "notice", state: "info", text: fields.map(field => field.description || field.title).join(" · "),
+            detail: { notice: "user_input", requestId, action: reply.action } });
+          return live() && !requestSignal?.aborted ? reply : { action: "cancel" };
+        } finally {
+          cancel();
+          signal.removeEventListener("abort", cancel);
+          requestSignal?.removeEventListener("abort", cancel);
+        }
+      }
       const setProviderRef = async ref => {
         const updated = await store.call("setProviderRef", { id, ref });
         session.providerRef = updated.provider_ref;
       };
       try {
-        await driver.run({ session: { ...session, options: { ...session.options } }, turn: { ...accepted }, signal, emitText, emitItem, requestApproval, setProviderRef });
+        await driver.run({ session: { ...session, options: { ...session.options } }, turn: { ...accepted }, signal, emitText, emitItem, requestApproval, requestInput, setProviderRef });
         await output.flush();
         if (outputFailure) throw outputFailure;
         await store.call("settle", { id, turnId: accepted.id, state: signal.aborted ? "cancelled" : "completed" });
@@ -153,7 +208,8 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
           }
         }
       } finally {
-        for (const [key, waiter] of decisions) if (waiter.turnId === accepted.id) waiter.finish({ decision: "cancel" });
+        for (const waiter of decisions.values()) if (waiter.turnId === accepted.id) waiter.finish({ decision: "cancel" });
+        for (const waiter of slot.inputs.values()) waiter.settle(null);
         slot.turn = null; slot.output = null; notify(id);
       }
     }
@@ -169,8 +225,8 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
     capabilities() {
       return { engine: "orchestrator-native", schemaVersion: 2, productionReady: false,
         supported: ["sessions", "durable-turns", "deduplication", "queued-send", "text-output", "timeline-items", "tool-approvals",
-          "steering", "event-pages", "explicit-recovery", "cancellation", "thread-resume"],
-        missing: ["live-harness-parity", "input-questions", "compaction", "session-tool-leases", "offline-AO-import", "Coding-Tools-cutover"],
+          "steering", "event-pages", "explicit-recovery", "cancellation", "thread-resume", "input-questions"],
+        missing: ["live-harness-parity", "compaction", "session-tool-leases", "offline-AO-import", "Coding-Tools-cutover"],
         drivers: [...available.keys()] };
     },
     async createSession({ workspaceId, harness, root, name = "", options = {} }) {
@@ -210,9 +266,21 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
       checkOpen();
       const value = await store.call("observe", { id, turnId });
       const selected = value.turn;
+      const slot = active.get(id);
+      const inputRequests = slot && !slot.controller.signal.aborted && (!turnId || turnId === slot.turn?.id)
+        ? [...slot.inputs.values()].filter(waiter => waiter.visible).map(waiter => structuredClone(waiter.input)) : [];
       return { sessionId: id, status: value.session.state, turnId: selected?.id ?? null, turnState: selected?.state ?? null,
-        answer: selected?.answer ?? "", error: selected?.error || null, needsInput: value.pendingApprovals > 0,
-        pendingApprovals: value.pendingApprovals, recoveryRequired: value.session.state === "unknown", productionReady: false };
+        answer: selected?.answer ?? "", error: selected?.error || null, needsInput: value.pendingApprovals > 0 || inputRequests.length > 0,
+        pendingApprovals: value.pendingApprovals, inputRequests, recoveryRequired: value.session.state === "unknown", productionReady: false };
+    },
+    resolveInput(id, requestId, { action, content } = {}) {
+      checkOpen();
+      if (!INPUT_ACTIONS.has(action)) throw failure("INVALID_INPUT", "Answer, decline or cancel the question");
+      const slot = active.get(id);
+      const waiter = slot?.inputs.get(requestId);
+      if (!waiter?.visible || slot.controller.signal.aborted) return { stale: true };
+      const reply = action === "accept" ? { action, content: validatedInput(waiter.input.fields, content) } : { action };
+      return { stale: !waiter.settle(reply) };
     },
     timeline(id, options = {}) { checkOpen(); return store.call("timeline", { ...options, id }); },
     pendingApprovals(id) { checkOpen(); return store.call("pendingApprovals", { id }); },

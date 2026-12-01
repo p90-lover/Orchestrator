@@ -12,6 +12,17 @@ test("direct transport preserves JSON and Unicode through a real child process",
   assert.deepEqual(await client.request("echo", payload), payload);
 });
 
+test("server requests carry their wire ID to the handler", async t => {
+  const serverRequest = Promise.withResolvers();
+  const client = createJsonLineClient({ ...launch, onRequest(method, params, id) {
+    serverRequest.resolve({ method, params, id });
+    return {};
+  } });
+  t.after(() => client.close());
+  await client.request("request");
+  assert.deepEqual(await serverRequest.promise, { method: "permission", params: {}, id: "server-request" });
+});
+
 test("child exit rejects ambiguous outstanding requests", async t => {
   const client = createJsonLineClient(launch);
   t.after(() => client.close());
