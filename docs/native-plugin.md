@@ -9,6 +9,7 @@ Status: **experimental prototype**, not a replacement for Coding Tools' chat eng
 - Serialized execution and turn-scoped cancellation. Recovery preserves unknown outcomes rather than replaying inference.
 - A bounded chat timeline (messages, tool items, notices, approvals) with backward pages.
 - Direct Codex app-server driver: persistent threads resumed after a restart (never re-run), scoped thread/turn events, approvals that wait for the host's decision and fail closed, steering and interrupt.
+- Non-secret Codex questions: `observe(sessionId, turnId).inputRequests` exposes live form fields. The host calls `resolveInput(sessionId, requestId, { action, content })` with `accept`, `decline` or `cancel`; `content` maps field keys to strings. Only the live request accepts a reply. The timeline keeps the answered/skipped marker, not the reply text.
 - A local stdio MCP server with `orchestrator_status` and `orchestrator_self_test`.
 
 The self-test uses a deterministic fixture driver, not an AI model. It executes a synthetic turn, submits the same command twice, checks completion events, closes storage, reopens it and verifies the answer and replay cursor survive without repeating execution. It removes its isolated test data afterward.
@@ -43,6 +44,6 @@ This verifies the host registration/configuration contract and MCP transport. **
 
 ## What still blocks removing AO
 
-MCP servers add tools; they do not replace the app's runtime/harness object. Coding Tools runs opt-in Orchestrator chats through its own host adapter, not through this plugin. Full harness parity, session tool leases, input questions, compaction, history import and cutover remain incomplete. Read [compatibility.md](compatibility.md) before any engine switch.
+MCP servers add tools; they do not replace the app's runtime/harness object. Coding Tools runs opt-in Orchestrator chats through its own host adapter, not through this plugin. Full harness parity, session tool leases, secret prompts, MCP elicitation, compaction, history import and cutover remain incomplete. Read [compatibility.md](compatibility.md) before any engine switch.
 
 Unsupported functionality must remain unavailable. Do not report a synthetic self-test as a successful live model conversation, and never silently fall back to AO while claiming native execution.

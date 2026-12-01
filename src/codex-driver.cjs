@@ -1,5 +1,6 @@
 "use strict";
 
+const { createHash } = require("node:crypto");
 const { createJsonLineClient } = require("./json-line-client.cjs");
 const failure = (code, message) => Object.assign(new Error(message), { code });
 
@@ -86,6 +87,32 @@ function decisionFor(method, answer) {
   return ["accept", "acceptForSession", "decline", "cancel"].includes(decision) ? decision : "cancel";
 }
 
+function inputQuestions(questions) {
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 8) return null;
+  const bounded = (value, max) => typeof value === "string" && Buffer.byteLength(value) <= max;
+  const ids = new Set();
+  const forms = [];
+  for (const question of questions) {
+    if (!bounded(question?.id, 256) || !question.id.trim() || ids.has(question.id) ||
+      (question.isSecret !== undefined && question.isSecret !== false) ||
+      !bounded(question.header, 200) || !bounded(question.question, 2000) || !question.question.trim()) return null;
+    ids.add(question.id);
+    const options = question.options ?? [];
+    if (!Array.isArray(options) || options.length > 16) return null;
+    const choices = [];
+    const labels = new Set();
+    for (const option of options) {
+      if (!bounded(option?.label, 200) || !option.label.trim() || labels.has(option.label) || !bounded(option.description, 500)) return null;
+      labels.add(option.label);
+      choices.push({ value: option.label, label: option.label, description: option.description });
+    }
+    const key = `q${forms.length + 1}`;
+    forms.push({ id: question.id, field: { key, type: choices.length ? "choice" : "text", title: question.header,
+      description: question.question, options: choices, ...(choices.length && question.isOther === true ? { customKey: `${key}_custom` } : {}) } });
+  }
+  return Buffer.byteLength(JSON.stringify(forms)) <= 24000 ? forms : null;
+}
+
 function createCodexDriver({ launch, model, createClient = createJsonLineClient, interruptWaitMs = INTERRUPT_WAIT_MS } = {}) {
   if (typeof launch !== "function") throw failure("INVALID_DRIVER", "A host-owned launch resolver is required");
   const connections = new Map();
@@ -129,6 +156,11 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
   function handleNotification(state, method, params) {
     const turn = state.turn;
     if (!turn || params.threadId !== state.threadId) return;
+    if (method === "serverRequest/resolved") {
+      // The transport queues request handlers; a withdrawal may be in the same stdout chunk.
+      queueMicrotask(() => turn.inputRequests.get(params.requestId)?.abort());
+      return;
+    }
     const providerId = params.turnId ?? params.turn?.id;
     if (!turn.providerId) {
       if (turn.early.length >= 256) throw failure("PROTOCOL_LIMIT", "Too many early turn events");
@@ -162,9 +194,30 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
       }, turn.reject);
     }
   }
-  async function handleRequest(state, method, params) {
+  async function handleRequest(state, method, params, rpcId) {
     const turn = state.turn;
-    if (!turn || params.threadId !== state.threadId || params.turnId !== turn.providerId) throw failure("REQUEST_SCOPE", "Harness request does not belong to the active turn");
+    if (!turn?.providerId || params.threadId !== state.threadId || params.turnId !== turn.providerId) throw failure("REQUEST_SCOPE", "Harness request does not belong to the active turn");
+    if (method === "item/tool/requestUserInput") {
+      const forms = inputQuestions(params.questions);
+      if (!forms || typeof params.itemId !== "string" || !params.itemId || params.itemId.length > 1024 || turn.interrupted) return { answers: {} };
+      const requestId = `input-${createHash("sha256").update(JSON.stringify([turn.localId, params.itemId])).digest("hex")}`;
+      if (turn.seenInputs.has(requestId) || turn.seenInputs.size >= 32 || turn.inputRequests.has(rpcId)) return { answers: {} };
+      turn.seenInputs.add(requestId);
+      const controller = new AbortController();
+      turn.inputRequests.set(rpcId, controller);
+      try {
+        const reply = await turn.requestInput({ requestId, fields: forms.map(form => form.field), signal: controller.signal });
+        if (reply?.action !== "accept" || controller.signal.aborted || state.turn !== turn || turn.interrupted) return { answers: {} };
+        return { answers: Object.fromEntries(forms.flatMap(({ id, field }) => {
+          const content = reply.content ?? {};
+          const value = field.customKey && Object.hasOwn(content, field.customKey) ? content[field.customKey]
+            : Object.hasOwn(content, field.key) ? content[field.key] : null;
+          return typeof value === "string" && value ? [[id, { answers: [value] }]] : [];
+        })) };
+      } finally {
+        turn.inputRequests.delete(rpcId);
+      }
+    }
     const requestId = safeKey(params.approvalId || params.itemId);
     if (!requestId) throw failure("INVALID_PROTOCOL", "Approval request has no identifier");
     if (method === "item/commandExecution/requestApproval") {
@@ -198,7 +251,7 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
       const { threadConfig = null, ...processOptions } = (await launch(session)) ?? {};
       state.client = createClient({ ...processOptions, cwd: session.root,
         onClose(error) { if (connections.get(session.id) === pending) connections.delete(session.id); state.turn?.reject(error); },
-        onRequest: (method, params) => handleRequest(state, method, params),
+        onRequest: (method, params, rpcId) => handleRequest(state, method, params, rpcId),
         onNotification: (method, params) => handleNotification(state, method, params),
       });
       try {
@@ -231,16 +284,17 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
   }
 
   return Object.freeze({
-    capabilities: Object.freeze({ sandbox: [...SANDBOXES], interactiveApprovals: true, steering: true, resumeAfterRestart: true, productionReady: false }),
-    async run({ session, turn: localTurn, signal, emitText, emitItem = async () => {}, requestApproval = async () => ({ decision: "decline" }), setProviderRef }) {
+    capabilities: Object.freeze({ sandbox: [...SANDBOXES], interactiveApprovals: true, interactiveInput: true, steering: true, resumeAfterRestart: true, productionReady: false }),
+    async run({ session, turn: localTurn, signal, emitText, emitItem = async () => {}, requestApproval = async () => ({ decision: "decline" }),
+      requestInput = async () => ({ action: "decline" }), setProviderRef }) {
       const state = await connection({ ...session, setProviderRef });
       if (signal.aborted) return;
       if (state.turn) throw failure("SESSION_BUSY", "Harness already has an active turn");
       let resolve, reject;
       const finished = new Promise((yes, no) => { resolve = yes; reject = no; });
       finished.catch(() => {});
-      const turn = { localId: localTurn.id, providerId: null, emitText, emitItem, requestApproval, writes: Promise.resolve(), early: [],
-        streamed: new Set(), notices: 0, resolve, reject, interrupted: false };
+      const turn = { localId: localTurn.id, providerId: null, emitText, emitItem, requestApproval, requestInput, writes: Promise.resolve(), early: [],
+        streamed: new Set(), inputRequests: new Map(), seenInputs: new Set(), notices: 0, resolve, reject, interrupted: false };
       state.turn = turn;
       // Interrupting keeps the Codex thread, so the chat can go on. Only a turn
       // that does not stop in time loses its process.
@@ -275,7 +329,11 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
         const uncertain = error instanceof Error ? error : failure("DRIVER_UNCERTAIN", "Harness delivery outcome is uncertain");
         uncertain.uncertain = true;
         throw uncertain;
-      } finally { signal.removeEventListener("abort", abort); if (state.turn === turn) state.turn = null; }
+      } finally {
+        signal.removeEventListener("abort", abort);
+        if (state.turn === turn) state.turn = null;
+        for (const request of turn.inputRequests.values()) request.abort();
+      }
     },
     async steer({ sessionId, turnId, prompt, clientMessageId }) {
       const state = await connections.get(sessionId);
