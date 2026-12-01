@@ -65,13 +65,16 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
         return;
       }
       const signal = slot.controller.signal;
-      const live = () => !closed && !signal.aborted && active.get(id) === slot && slot.turn === accepted;
+      // `owned`: the turn still holds its slot. `live`: it also may produce new output. A stop
+      // refuses new output at once, but text the harness produced before it is still written.
+      const owned = () => !closed && active.get(id) === slot && slot.turn === accepted;
+      const live = () => owned() && !signal.aborted;
       let outputFailure = null;
       const track = error => { outputFailure ??= error; throw error; };
       const output = createTurnOutput({
         delayMs: Math.min(Math.max(Number.isInteger(flushDelayMs) ? flushDelayMs : 50, 1), 100),
         async write(record) {
-          if (!live() && record.type !== "steer") throw failure("TURN_NOT_RUNNING", "Output belongs to an inactive turn");
+          if (!owned() && record.type !== "steer") throw failure("TURN_NOT_RUNNING", "Output belongs to an inactive turn");
           const turnId = accepted.id;
           let result;
           if (record.type === "text") result = await store.call("append", { id, turnId, delta: record.text, segment: record.segment });
