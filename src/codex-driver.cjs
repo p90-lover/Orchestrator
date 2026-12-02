@@ -12,6 +12,11 @@ const QUIET = ["rawResponseItem/completed", "rawResponse/completed", "item/reaso
   "item/reasoning/summaryPartAdded", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "command/exec/outputDelta",
   "process/outputDelta", "thread/realtime/transcript/delta", "thread/realtime/outputAudio/delta"];
 const INTERRUPT_WAIT_MS = 10000;
+// How long a new `codex app-server` may take to answer `initialize` and to open its thread. Measured
+// 2026-12-03 with Codex 0.173 on the app's data disk: 2.6 s warm, 13.7-27.6 s cold, and over 30 s
+// while the app itself was starting, which the old 30 s limit (meant for requests to a running
+// Codex) turned into a failed first message, "Harness execution failed" after 37 s.
+const START_TIMEOUT_MS = 180000;
 
 // Codex IDs become storage keys; anything outside the key alphabet is replaced
 // rather than failing the turn.
@@ -86,7 +91,7 @@ function decisionFor(method, answer) {
   return ["accept", "acceptForSession", "decline", "cancel"].includes(decision) ? decision : "cancel";
 }
 
-function createCodexDriver({ launch, model, createClient = createJsonLineClient, interruptWaitMs = INTERRUPT_WAIT_MS } = {}) {
+function createCodexDriver({ launch, model, createClient = createJsonLineClient, interruptWaitMs = INTERRUPT_WAIT_MS, startTimeoutMs = START_TIMEOUT_MS } = {}) {
   if (typeof launch !== "function") throw failure("INVALID_DRIVER", "A host-owned launch resolver is required");
   const connections = new Map();
   let closed = false;
@@ -190,6 +195,18 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
     }
     throw failure("UNSUPPORTED_REQUEST", "This driver does not implement that interactive request");
   }
+  // Why a connection never opened, in the person's terms (the engine shows a `readable` message as
+  // the turn's error). Nothing reached the model, so the chat can send its message again.
+  const STARTUP = {
+    DRIVER_TIMEOUT: `Codex didn't start within ${Math.round(startTimeoutMs / 60000)} minutes, so nothing was sent. Send the message again.`,
+    DRIVER_SPAWN_FAILED: "Codex couldn't start, so nothing was sent.",
+    DRIVER_EXITED: "Codex closed while it was starting, so nothing was sent. Send the message again.",
+    HARNESS_REQUEST_FAILED: "Codex refused to open this chat's conversation, so nothing was sent.",
+  };
+  function startFailure(error) {
+    if (error?.readable === true || !STARTUP[error?.code]) return error;
+    return Object.assign(new Error(STARTUP[error.code]), { code: error.code, readable: true });
+  }
   async function connection(session) {
     if (closed) throw failure("DRIVER_CLOSED", "Native driver has closed");
     if (connections.has(session.id)) return connections.get(session.id);
@@ -202,22 +219,23 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
         onNotification: (method, params) => handleNotification(state, method, params),
       });
       try {
+        const starting = { timeoutMs: startTimeoutMs };
         await state.client.request("initialize", { clientInfo: { name: "coding_tools_orchestrator", title: "Orchestrator", version: "0.3.0" },
-          capabilities: { experimentalApi: true, requestAttestation: false, optOutNotificationMethods: QUIET } });
+          capabilities: { experimentalApi: true, requestAttestation: false, optOutNotificationMethods: QUIET } }, starting);
         state.client.notify("initialized", {});
         const settings = threadSettings(session, threadConfig);
         // A session that already has a Codex thread resumes it; resuming loads
         // the saved conversation and never re-runs a turn.
         const response = session.providerRef
-          ? await state.client.request("thread/resume", { threadId: session.providerRef, ...settings, excludeTurns: true })
-          : await state.client.request("thread/start", { ...settings, ephemeral: false });
+          ? await state.client.request("thread/resume", { threadId: session.providerRef, ...settings, excludeTurns: true }, starting)
+          : await state.client.request("thread/start", { ...settings, ephemeral: false }, starting);
         if (typeof response?.thread?.id !== "string") throw failure("INVALID_PROTOCOL", "Harness did not return a thread ID");
         state.threadId = response.thread.id;
         // Codex writes a thread to disk with its first turn; until then there is
         // nothing to resume, so the reference is saved once a turn is accepted.
         state.saved = Boolean(session.providerRef);
         return state;
-      } catch (error) { await state.client.close(); throw error; }
+      } catch (error) { await state.client.close(); throw startFailure(error); }
     })();
     connections.set(session.id, pending);
     pending.catch(() => { if (connections.get(session.id) === pending) connections.delete(session.id); });
@@ -288,6 +306,15 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
       const state = await connections.get(sessionId)?.catch(() => null);
       if (!state || state.turn?.localId !== turnId) return;
       // The engine has already aborted the turn's signal, which interrupts it.
+    },
+    /**
+     * Starts the session's Codex and opens its thread now, before its first turn needs them: the
+     * host calls this when a chat is about to be used (a new chat opened, typing in one), so the
+     * message does not wait for `codex app-server` to start. The turn reuses this connection.
+     */
+    async prepare({ session }) {
+      if (closed) throw failure("DRIVER_CLOSED", "Native driver has closed");
+      await connection(session);
     },
     async release({ sessionId }) { await retire(sessionId); },
     async close() {

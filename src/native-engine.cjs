@@ -7,6 +7,12 @@ const { createTurnOutput } = require("./turn-output.cjs");
 
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
+// What a failed turn says. A driver or host marks an error `readable` when its message is written
+// for the person ("Codex didn't start within 3 minutes", "CPA isn't running"); anything else keeps
+// the generic line, since protocol messages ("Harness request outcome is unknown") say nothing useful.
+function failureText(error) {
+  return error?.readable === true && typeof error.message === "string" && error.message ? error.message.slice(0, 500) : "Harness execution failed";
+}
 
 function publicSession(row) {
   let options = {};
@@ -148,7 +154,7 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
               id,
               turnId: accepted.id,
               state: "failed",
-              error: outputFailure ? "Native output could not be persisted" : "Harness execution failed",
+              error: outputFailure ? "Native output could not be persisted" : failureText(error),
             });
           }
         }
@@ -267,6 +273,16 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
       await driver.release?.({ sessionId: id });
       notify(id);
       return { ok: true, cancelled: cancelled.count };
+    },
+    // Opens the session's harness connection ahead of its first turn, which then reuses it (the host
+    // calls this when a chat is about to be used). False for a closed or busy session, or a driver
+    // that connects only when a turn runs.
+    async prepare(id) {
+      checkOpen();
+      const { session, driver } = await driverFor(id);
+      if (session.state === "closed" || typeof driver.prepare !== "function" || active.get(id)?.turn) return false;
+      await driver.prepare({ session: { ...session, options: { ...session.options } } });
+      return true;
     },
     // Lets an idle session's harness process go. The next turn reattaches.
     async release(id) {
