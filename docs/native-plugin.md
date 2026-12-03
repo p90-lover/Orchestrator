@@ -14,7 +14,17 @@ Status: **experimental prototype**, not a replacement for Coding Tools' chat eng
 
 The self-test uses a deterministic fixture driver, not an AI model. It executes a synthetic turn, submits the same command twice, checks completion events, closes storage, reopens it and verifies the answer and replay cursor survive without repeating execution. It removes its isolated test data afterward.
 
-## Load into Coding Tools
+## Native runtime in Coding Agent
+
+A Coding Agent build with native plugin support shows **Orchestrator (native)** in **Connections → App plugins**. This is the runtime for opt-in Orchestrator chats, not the AO fork or the diagnostic MCP server below. The app starts with the bundled runtime when offline or when no verified update is usable. Auto-update is enabled by default for this runtime only. Turning it off persists across launches; manual Update remains available.
+
+The host checks the exact release tag, GitHub's SHA-256, the six-module inventory, host API 1 and SQLite schema 2. Updates stage in app data and activate on the next normal host launch. They do not restart the app or CPA, move chat data, or change the default chat engine. A host without native question cards passes `interactiveInput: false` to `createCodexDriver`; approval handling remains independent.
+
+### Publish a compatible release
+
+Use a checked release PR with the package version and bilingual notes. On its exact merge to `main`, run **Orchestrator native plugin release** with the full merge SHA as `source_revision`. The workflow produces `orchestrator-native-v1.json` and `SHA256SUMS.txt`, verifies the draft's assets by downloading them again, and publishes only after verification. Alpha tags stay prereleases. If the module inventory, native host API or storage compatibility changes, publish a new bundle format and update the consuming host before offering it for auto-update.
+
+## Load the diagnostic MCP into Coding Tools
 
 Requires Node **22.13 or newer** with `node:sqlite`. No npm install is required to run the server.
 
