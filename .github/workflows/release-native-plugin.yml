@@ -1,0 +1,52 @@
+name: Orchestrator native plugin release
+on:
+  workflow_dispatch:
+    inputs:
+      source_revision:
+        description: Full checked merge SHA on main
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: orchestrator-native-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      SOURCE_REVISION: ${{ inputs.source_revision }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '22'
+      - name: Verify and package the selected revision
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          node --test tests/native-app-bundle.test.cjs
+          node scripts/package-native-plugin.cjs "$RUNNER_TEMP/native-plugin"
+      - name: Read back the draft before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$(node -p 'require("./package.json").version')"
+          notes="docs/releases/$tag.md"
+          dir="$RUNNER_TEMP/native-plugin"
+          flags=()
+          if [[ "$tag" == *-alpha.* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$SOURCE_REVISION" \
+            --title "Orchestrator $tag" --notes-file "$notes" "${flags[@]}" \
+            "$dir/orchestrator-native-v1.json" "$dir/SHA256SUMS.txt"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$dir/readback"
+          (cd "$dir/readback" && sha256sum -c ../SHA256SUMS.txt && cmp SHA256SUMS.txt ../SHA256SUMS.txt)
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" = "$SOURCE_REVISION"

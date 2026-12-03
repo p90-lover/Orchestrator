@@ -113,7 +113,7 @@ function inputQuestions(questions) {
   return Buffer.byteLength(JSON.stringify(forms)) <= 24000 ? forms : null;
 }
 
-function createCodexDriver({ launch, model, createClient = createJsonLineClient, interruptWaitMs = INTERRUPT_WAIT_MS } = {}) {
+function createCodexDriver({ launch, model, createClient = createJsonLineClient, interruptWaitMs = INTERRUPT_WAIT_MS, interactiveInput = true } = {}) {
   if (typeof launch !== "function") throw failure("INVALID_DRIVER", "A host-owned launch resolver is required");
   const connections = new Map();
   let closed = false;
@@ -198,6 +198,7 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
     const turn = state.turn;
     if (!turn?.providerId || params.threadId !== state.threadId || params.turnId !== turn.providerId) throw failure("REQUEST_SCOPE", "Harness request does not belong to the active turn");
     if (method === "item/tool/requestUserInput") {
+      if (interactiveInput !== true) return { answers: {} };
       const forms = inputQuestions(params.questions);
       if (!forms || typeof params.itemId !== "string" || !params.itemId || params.itemId.length > 1024 || turn.interrupted) return { answers: {} };
       const requestId = `input-${createHash("sha256").update(JSON.stringify([turn.localId, params.itemId])).digest("hex")}`;
@@ -284,7 +285,7 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
   }
 
   return Object.freeze({
-    capabilities: Object.freeze({ sandbox: [...SANDBOXES], interactiveApprovals: true, interactiveInput: true, steering: true, resumeAfterRestart: true, productionReady: false }),
+    capabilities: Object.freeze({ sandbox: [...SANDBOXES], interactiveApprovals: true, interactiveInput: interactiveInput === true, steering: true, resumeAfterRestart: true, productionReady: false }),
     async run({ session, turn: localTurn, signal, emitText, emitItem = async () => {}, requestApproval = async () => ({ decision: "decline" }),
       requestInput = async () => ({ action: "decline" }), setProviderRef }) {
       const state = await connection({ ...session, setProviderRef });

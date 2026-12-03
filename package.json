@@ -1,6 +1,6 @@
 {
   "name": "@coding-tools/orchestrator",
-  "version": "0.3.0-alpha.2",
+  "version": "0.3.0-alpha.3",
   "description": "Engine-independent orchestration handler and Coding Tools compatibility contract",
   "private": true,
   "license": "UNLICENSED",

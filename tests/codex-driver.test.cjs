@@ -66,6 +66,23 @@ test("direct Codex protocol owns one persistent thread and streams each message 
   await driver.close();
 });
 
+test("a host without question cards declines native questions without pausing the turn", { timeout: 2_000 }, async t => {
+  let answer;
+  const peer = fakePeer({ async onTurn(turnId, p) {
+    try {
+      answer = await p.ask("item/tool/requestUserInput", { turnId, itemId: "hidden-question",
+        questions: [{ id: "choice", header: "Length", question: "How long?", options: [{ label: "Short", description: "Brief" }] }] }, 12);
+    } finally { p.complete(turnId); }
+  } });
+  const driver = createCodexDriver({ launch: async () => ({}), createClient: peer.createClient, interactiveInput: false });
+  t.after(() => driver.close());
+  let calls = 0;
+  await run(driver, { requestInput: async () => { calls++; return { action: "decline" }; } });
+  assert.deepEqual(answer, { answers: {} });
+  assert.equal(calls, 0);
+  assert.equal(driver.capabilities.interactiveInput, false);
+});
+
 test("a session with a saved thread resumes it instead of starting a new one", async () => {
   const peer = fakePeer();
   const driver = createCodexDriver({ launch: async () => ({}), createClient: options => peer.createClient(options) });
