@@ -64,12 +64,14 @@ function createJsonLineClient({ executable, args = [], cwd, env, onNotification 
   child.on("close", () => shutdown(failure("DRIVER_EXITED", "Harness process exited before its outcome was confirmed")));
   child.stdin.on("error", () => shutdown(failure("DRIVER_WRITE_FAILED", "Harness request delivery is uncertain")));
   return Object.freeze({
-    request(method, params = {}) {
+    // `timeoutMs` overrides the client's limit for one request: a cold harness's start-up requests
+    // (the driver's initialize and thread open) can take far longer than a request to a running one.
+    request(method, params = {}, { timeoutMs = requestTimeoutMs } = {}) {
       if (closed) return Promise.reject(failure("DRIVER_CLOSED", "Harness connection is closed"));
       if (pending.size >= 64) return Promise.reject(failure("DRIVER_BACKPRESSURE", "Too many harness requests"));
       return new Promise((resolve, reject) => {
         const id = ++sequence;
-        const timer = setTimeout(() => shutdown(failure("DRIVER_TIMEOUT", "Harness request outcome is unknown")), requestTimeoutMs);
+        const timer = setTimeout(() => shutdown(failure("DRIVER_TIMEOUT", "Harness request outcome is unknown")), timeoutMs);
         pending.set(id, { resolve, reject, timer });
         try { send({ id, method, params }); } catch (error) { clearTimeout(timer); pending.delete(id); reject(error); }
       });
