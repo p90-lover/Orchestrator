@@ -34,7 +34,7 @@ function createJsonLineClient({ executable, args = [], cwd, env, onNotification 
       if (++requestCount > 32) throw failure("DRIVER_BACKPRESSURE", "Too many outstanding harness requests");
       Promise.resolve().then(() => {
         if (typeof onRequest !== "function") throw failure("UNSUPPORTED_REQUEST", "Harness request is not supported");
-        return onRequest(message.method, message.params ?? {});
+        return onRequest(message.method, message.params ?? {}, message.id);
       }).then(result => { if (!closed) send({ id: message.id, result }); }, () => {
         if (!closed) send({ id: message.id, error: { code: -32601, message: "Request is unsupported or denied by the host" } });
       }).catch(error => shutdown(error)).finally(() => { requestCount -= 1; });

@@ -12,7 +12,7 @@ function fakePeer({ onTurn = (id, peer) => peer.complete(id), ack = id => ({ tur
     requests: [], notifications: [], closed: 0,
     emit(method, params) { hooks.onNotification(method, { threadId: "thread-1", ...params }); },
     complete(id, status = "completed", error = null) { peer.emit("turn/completed", { turn: { id, status, error } }); },
-    ask(method, params) { return hooks.onRequest(method, { threadId: "thread-1", ...params }); },
+    ask(method, params, rpcId) { return hooks.onRequest(method, { threadId: "thread-1", ...params }, rpcId); },
     createClient(options) {
       hooks = options;
       return {
@@ -39,7 +39,7 @@ function fakePeer({ onTurn = (id, peer) => peer.complete(id), ack = id => ({ tur
 const session = { id: "session-1", root: __dirname, options: {} };
 const run = (driver, extra = {}) => driver.run({ session, turn: { id: extra.id ?? "local", prompt: "synthetic prompt", client_id: "client" },
   signal: extra.signal ?? new AbortController().signal, emitText: extra.emitText ?? (async () => {}), emitItem: extra.emitItem ?? (async () => {}),
-  requestApproval: extra.requestApproval, setProviderRef: extra.setProviderRef });
+  requestApproval: extra.requestApproval, requestInput: extra.requestInput, setProviderRef: extra.setProviderRef });
 
 test("direct Codex protocol owns one persistent thread and streams each message as its own segment", async () => {
   const peer = fakePeer({ onTurn(id, p) {
@@ -145,6 +145,48 @@ test("unknown decisions fail closed and declined permissions grant nothing", asy
   assert.deepEqual(replies, [{ decision: "cancel" }, { permissions: {}, scope: "turn" }]);
   await assert.rejects(Promise.resolve().then(() => peer.ask("item/tool/requestUserInput", { turnId: "turn-1", itemId: "q" })), { code: "REQUEST_SCOPE" });
   await driver.close();
+});
+
+test("Codex questions return exact option labels and free text only to the asking request", async t => {
+  let turnId;
+  const peer = fakePeer({ onTurn(id) { turnId = id; } });
+  const driver = createCodexDriver({ launch: async () => ({}), createClient: options => peer.createClient(options) });
+  t.after(() => driver.close());
+  const questions = [
+    { id: "style", header: "Style", question: "Which style?", options: [{ label: "Compact (Recommended)", description: "Minimal" }] },
+    { id: "custom:mode", header: "Mode", question: "Which mode?", isOther: true, options: [{ label: "Default", description: "Standard" }] },
+    { id: "__proto__", header: "Note", question: "Anything else?", options: null },
+  ];
+  let asked;
+  const running = run(driver, { requestInput: request => new Promise(resolve => { asked = { request, resolve }; }) });
+  while (!turnId) await new Promise(resolve => setImmediate(resolve));
+  const ask = (itemId, fields, rpcId) => peer.ask("item/tool/requestUserInput", { turnId, itemId, questions: fields }, rpcId);
+  const pending = ask("item-1", questions, 42);
+  assert.deepEqual(asked.request.fields.map(field => [field.key, field.type, field.options[0]?.value, field.customKey]), [
+    ["q1", "choice", "Compact (Recommended)", undefined], ["q2", "choice", "Default", "q2_custom"], ["q3", "text", undefined, undefined],
+  ]);
+  assert.deepEqual(await ask("item-1", questions, 43), { answers: {} });
+  assert.deepEqual(await ask("item-secret", [{ ...questions[0], isSecret: true }], 44), { answers: {} });
+  assert.deepEqual(await ask("item-duplicate", [questions[0], questions[0]], 45), { answers: {} });
+  await assert.rejects(peer.ask("item/tool/requestUserInput", { turnId: "old-turn", itemId: "old", questions }, 46), { code: "REQUEST_SCOPE" });
+  asked.resolve({ action: "accept", content: { q1: "Compact (Recommended)", q2: "Default", q2_custom: "Manual", q3: "保留" } });
+  assert.deepEqual(await pending, { answers: { style: { answers: ["Compact (Recommended)"] },
+    "custom:mode": { answers: ["Manual"] }, ["__proto__"]: { answers: ["保留"] } } });
+
+  const dismissed = ask("item-2", questions, 47);
+  asked.resolve({ action: "decline" });
+  assert.deepEqual(await dismissed, { answers: {} });
+  const withdrawn = ask("item-3", questions, 48);
+  peer.emit("serverRequest/resolved", { requestId: 47 });
+  await Promise.resolve();
+  assert.equal(asked.request.signal.aborted, false);
+  peer.emit("serverRequest/resolved", { requestId: 48 });
+  await Promise.resolve();
+  assert.equal(asked.request.signal.aborted, true);
+  asked.resolve({ action: "accept", content: { q3: "too late" } });
+  assert.deepEqual(await withdrawn, { answers: {} });
+  peer.complete(turnId);
+  await running;
 });
 
 test("failed native turns fail the caller and show the harness's error", async () => {

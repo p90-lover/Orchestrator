@@ -103,6 +103,53 @@ test("a chat turn records text, tools and a waiting approval in timeline order",
   } finally { await engine.close(); }
 });
 
+test("native questions are turn-scoped, reject invalid answers, and expire on withdrawal or Stop", async () => {
+  const replies = new Map();
+  const withdraw = new AbortController();
+  const fields = [{ key: "q1", type: "choice", title: "Format", description: "Which format?", options: [{ value: "Short", label: "Short", description: "" }] }];
+  const driver = {
+    async run({ turn, emitText, requestInput }) {
+      await emitText("Before", "before");
+      const reply = await requestInput({ requestId: `input-${turn.id}`, fields, ...(turn.prompt === "withdraw" ? { signal: withdraw.signal } : {}) });
+      replies.set(turn.id, reply);
+      if (reply.action !== "cancel") await emitText("After", "after");
+    },
+    async cancel() {},
+  };
+  const engine = await createNativeEngine({ dataRoot: directory(), drivers: { fixture: driver } });
+  try {
+    const create = () => engine.createSession({ workspaceId: "w", harness: "fixture", root: __dirname });
+    const session = await create(), foreign = await create();
+    const sent = await engine.send(session.id, "answer", "c1");
+    const waiting = await until(() => engine.observe(session.id, sent.turnId), value => value.needsInput);
+    const [question] = waiting.inputRequests;
+    assert.equal(question.turnId, sent.turnId);
+    assert.equal(waiting.pendingApprovals, 0);
+    assert.equal(waiting.answer, "Before");
+    assert.throws(() => engine.resolveInput(session.id, question.requestId, { action: "accept", content: { q1: "Other" } }), { code: "INVALID_INPUT" });
+    assert.deepEqual(engine.resolveInput(foreign.id, question.requestId, { action: "accept", content: { q1: "Short" } }), { stale: true });
+    await assert.rejects(engine.resolveApproval(session.id, question.requestId, { decision: "accept" }), { code: "APPROVAL_NOT_FOUND" });
+    assert.deepEqual(engine.resolveInput(session.id, question.requestId, { action: "accept", content: { q1: "Short" } }), { stale: false });
+    assert.deepEqual(engine.resolveInput(session.id, question.requestId, { action: "decline" }), { stale: true });
+    await until(() => engine.observe(session.id, sent.turnId), value => value.turnState === "completed");
+    assert.deepEqual(replies.get(sent.turnId), { action: "accept", content: { q1: "Short" } });
+    const { items } = await engine.timeline(session.id);
+    assert.deepEqual(items.slice(1).map(item => [item.kind, item.text]), [["assistant", "Before"], ["notice", "Which format?"], ["assistant", "After"]]);
+    assert.ok(!JSON.stringify(items.find(item => item.kind === "notice")).includes("Short"), "the reply stays out of native storage");
+
+    for (const prompt of ["withdraw", "stop"]) {
+      const turn = await engine.send(session.id, prompt, prompt);
+      const pending = await until(() => engine.observe(session.id, turn.turnId), value => value.inputRequests.length === 1);
+      assert.deepEqual((await engine.observe(session.id, sent.turnId)).inputRequests, []);
+      if (prompt === "withdraw") withdraw.abort();
+      else await engine.cancel(session.id, turn.turnId);
+      assert.deepEqual(engine.resolveInput(session.id, pending.inputRequests[0].requestId, { action: "accept", content: { q1: "Short" } }), { stale: true });
+      await until(() => engine.observe(session.id, turn.turnId), value => value.turnState === (prompt === "stop" ? "cancelled" : "completed"));
+      assert.deepEqual(replies.get(turn.turnId), { action: "cancel" });
+    }
+  } finally { await engine.close(); }
+});
+
 test("a harness without steering refuses input during a turn", async () => {
   const engine = await createNativeEngine({ dataRoot: directory(), drivers: { fixture: { async run({ signal }) { await abortWait(signal); }, async cancel() {} } } });
   try {
