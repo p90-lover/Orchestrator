@@ -83,6 +83,10 @@ test("a chat turn records text, tools and a waiting approval in timeline order",
     // Cancelling while an approval waits answers it "cancel" and expires it.
     const second = await engine.send(session.id, "do it again", "c2");
     await until(() => engine.observe(session.id, second.turnId), value => value.needsInput);
+    const previous = await engine.observe(session.id, sent.turnId);
+    assert.equal(previous.pendingApprovals, 0, "an older turn has no access to a newer turn's pending approvals");
+    assert.equal(previous.needsInput, false);
+    assert.equal((await engine.observe(session.id)).pendingApprovals, 1, "session-level observation still reports pending work");
     await engine.cancel(session.id, second.turnId);
     assert.deepEqual(decision, { decision: "cancel" });
     const after = await engine.timeline(session.id);

@@ -267,7 +267,10 @@ const operations = {
     const current = requireSession(id);
     const selected = turnId ? turn(id, turnId) : query("SELECT * FROM turns WHERE session_id=? ORDER BY ordinal DESC LIMIT 1", id);
     if (turnId && !selected) throw fail("TURN_NOT_FOUND", "Turn does not belong to this session");
-    const waiting = query("SELECT COUNT(*) AS count FROM entries WHERE session_id=? AND kind='approval' AND state='pending'", id).count;
+    // Exact turn observers must not show a newer turn's pending approval.
+    const waiting = turnId
+      ? query("SELECT COUNT(*) AS count FROM entries WHERE session_id=? AND turn_id=? AND kind='approval' AND state='pending'", id, turnId).count
+      : query("SELECT COUNT(*) AS count FROM entries WHERE session_id=? AND kind='approval' AND state='pending'", id).count;
     return { session: current, turn: selected ?? null, pendingApprovals: waiting };
   },
   events({ id, after = 0, limit = 50 }) {
