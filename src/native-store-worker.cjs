@@ -237,12 +237,27 @@ const operations = {
     return db.prepare("SELECT * FROM entries WHERE session_id=? AND kind='approval' AND state='pending' ORDER BY ordinal LIMIT 50").all(id).map(publicEntry);
   },
   // Pages run backwards from the newest entry: `before` is the smallest ordinal
-  // already shown, 0 for the newest page.
-  timeline({ id, before = 0, limit = 50 }) {
+  // already shown, 0 for the newest page. A turn filter keeps that same cursor
+  // contract but never scans entries from unrelated turns.
+  timeline({ id, before = 0, limit = 50, turnId = null }) {
     requireSession(id);
     if (!Number.isSafeInteger(before) || before < 0) throw fail("INVALID_CURSOR", "Invalid timeline cursor");
+    const args = [id];
+    let where = "session_id=?";
+    if (turnId !== null) {
+      if (!query("SELECT 1 FROM turns WHERE session_id=? AND id=?", id, identifier(turnId))) {
+        throw fail("TURN_NOT_FOUND", "Turn does not belong to this session");
+      }
+      where += " AND turn_id=?";
+      args.push(turnId);
+    }
+    // With a simple upper bound an older page can seek to its cursor.
+    if (before !== 0) {
+      where += " AND ordinal<?";
+      args.push(before);
+    }
     const size = pageSize(limit);
-    const rows = db.prepare("SELECT * FROM entries WHERE session_id=? AND (?=0 OR ordinal<?) ORDER BY ordinal DESC LIMIT ?").all(id, before, before, size + 1);
+    const rows = db.prepare(`SELECT * FROM entries WHERE ${where} ORDER BY ordinal DESC LIMIT ?`).all(...args, size + 1);
     const hasMore = rows.length > size;
     if (hasMore) rows.pop();
     rows.reverse();
@@ -371,6 +386,9 @@ try {
         ORDER BY ordinal,part;
       PRAGMA user_version=2;`);
   });
+  // Additive index: existing v2 databases get it on first open, and older
+  // binaries can still read the same database without a schema version change.
+  db.exec("CREATE INDEX IF NOT EXISTS session_turn_entries ON entries(session_id,turn_id,ordinal)");
   transaction(() => {
     const running = db.prepare("SELECT id,session_id FROM turns WHERE state='running'").all();
     const touchedSessions = new Set();
