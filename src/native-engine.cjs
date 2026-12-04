@@ -61,10 +61,13 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
 
   function checkOpen() { if (closed) throw failure("ENGINE_CLOSED", "Native engine is closed"); }
   function notify(id) { for (const listener of listeners) { try { listener({ sessionId: id }); } catch {} } }
+  function nextWaitingSession() {
+    for (const id of waiting) if (!active.has(id)) return id;
+  }
   function dispatch() {
     if (closed) return;
     while (active.size < maxActiveSessions && waiting.size) {
-      const id = [...waiting].find(candidate => !active.has(candidate));
+      const id = nextWaitingSession();
       if (id === undefined) break;
       waiting.delete(id);
       const slot = { controller: new AbortController(), turn: null, job: null, output: null, inputs: new Map() };
@@ -218,6 +221,13 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
         for (const waiter of decisions.values()) if (waiter.turnId === accepted.id) waiter.finish({ decision: "cancel" });
         for (const waiter of slot.inputs.values()) waiter.settle(null);
         slot.turn = null; slot.output = null; notify(id);
+      }
+      // Yield only after the turn settles. Move this session behind runnable peers;
+      // the next claim still checks the durable FIFO and refuses unresolved work.
+      if (!closed && !signal.aborted && nextWaitingSession() !== undefined) {
+        waiting.delete(id);
+        waiting.add(id);
+        return;
       }
     }
   }
