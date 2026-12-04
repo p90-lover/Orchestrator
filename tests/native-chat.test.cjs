@@ -186,3 +186,35 @@ test("version-1 data upgrades in place and keeps its history readable", async ()
   assert.equal(check.prepare("PRAGMA user_version").get().user_version, 2);
   check.close();
 });
+
+test("tool-only and blank-output turns are unconfirmed without repeating the tool", async () => {
+  let runs = 0;
+  const driver = {
+    async run({ turn, emitText, emitItem }) {
+      runs++;
+      await emitItem({ key: "tool-" + turn.client_id, kind: "tool", state: "completed", text: "fixture completed", detail: { exitCode: 0 } });
+      if (turn.prompt === "blank") await emitText(" \n\t ");
+      if (turn.prompt === "answer") await emitText("Verified result");
+    },
+    async cancel() {},
+  };
+  const engine = await createNativeEngine({ dataRoot: directory(), drivers: { fixture: driver } });
+  try {
+    const sessions = [];
+    for (const [prompt, expected] of [["tool only", "unknown"], ["blank", "unknown"], ["answer", "completed"]]) {
+      const session = await engine.createSession({ workspaceId: "w", harness: "fixture", root: __dirname });
+      sessions.push(session);
+      const clientId = prompt.replaceAll(" ", "-");
+      const sent = await engine.send(session.id, prompt, clientId);
+      const observed = await until(() => engine.observe(session.id, sent.turnId), s => s.turnState === expected);
+      assert.equal(observed.turnState, expected);
+      const duplicate = await engine.send(session.id, prompt, clientId);
+      assert.equal(duplicate.turnId, sent.turnId);
+      assert.equal(duplicate.duplicate, true);
+    }
+    assert.equal(runs, 3);
+    const pages = await Promise.all(sessions.map(session => engine.timeline(session.id)));
+    for (const page of pages) assert.equal(page.items.filter(item => item.kind === "tool").length, 1);
+    assert.ok(pages[2].items.some(item => item.kind === "assistant" && item.text === "Verified result"));
+  } finally { await engine.close(); }
+});
