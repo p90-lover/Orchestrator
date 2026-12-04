@@ -116,7 +116,12 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
       });
       slot.output = output;
       const inactive = () => Promise.reject(failure("TURN_NOT_RUNNING", "Output belongs to an inactive turn"));
-      const emitText = (delta, segment = "") => live() ? output.text(delta, segment).catch(track) : inactive();
+      let sawReplyText = false;
+      const emitText = (delta, segment = "") => {
+        if (!live()) return inactive();
+        if (typeof delta === "string" && delta.trim()) sawReplyText = true;
+        return output.text(delta, segment).catch(track);
+      };
       const emitItem = item => live() ? output.record({ type: "item", item }).catch(track) : inactive();
       // The answer promise is registered before the request is stored, so a
       // decision can never arrive before anyone is waiting for it. Storage
@@ -183,7 +188,11 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
         await driver.run({ session: { ...session, options: { ...session.options } }, turn: { ...accepted }, signal, emitText, emitItem, requestApproval, requestInput, setProviderRef });
         await output.flush();
         if (outputFailure) throw outputFailure;
-        await store.call("settle", { id, turnId: accepted.id, state: signal.aborted ? "cancelled" : "completed" });
+        // A resolved driver call says the transport ended, not that the chat received
+        // a reply. Tools may already have had effects, so a missing reply is unknown.
+        const state = signal.aborted ? "cancelled" : sawReplyText ? "completed" : "unknown";
+        await store.call("settle", { id, turnId: accepted.id, state,
+          ...(state === "unknown" ? { error: "The driver finished without an assistant reply; the result is unconfirmed" } : {}) });
       } catch (error) {
         if (signal.aborted) {
           await output.flush().catch(() => {});
