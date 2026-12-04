@@ -82,6 +82,41 @@ test("prepare starts Codex and opens the thread, and the first turn reuses that 
   await assert.rejects(driver.prepare({ session }), { code: "DRIVER_CLOSED" });
 });
 
+for (const phase of ["initialize", "thread/start"]) {
+  test(`Stop cancels an unsent turn while Codex waits on ${phase}`, async () => {
+    const peer = scriptedCodex();
+    const hold = Promise.withResolvers();
+    const sent = [];
+    let waiting = false;
+    const driver = createCodexDriver({ launch: async () => ({}), createClient(options) {
+      const client = peer.createClient(options);
+      return { ...client, async request(method, params, options) {
+        if (method === phase) { waiting = true; await hold.promise; }
+        if (method === "turn/start") sent.push(params.input[0].text);
+        return client.request(method, params, options);
+      } };
+    } });
+    const engine = await createNativeEngine({ dataRoot: directory(), drivers: { codex: driver } });
+    try {
+      const opened = await engine.createSession({ workspaceId: "workspace", harness: "codex", root: __dirname });
+      const first = await engine.send(opened.id, "cancel this", "first");
+      await until(() => waiting, Boolean);
+      const queued = await engine.send(opened.id, "keep this", "second");
+      const stopped = await Promise.race([engine.cancel(opened.id, first.turnId), pause(4000, null, { ref: false })]);
+      assert.deepEqual(stopped, { turnId: first.turnId, state: "cancelled" }, "Stop must settle before Codex is ready");
+      assert.deepEqual(sent, []);
+      hold.resolve();
+      await until(() => engine.observe(opened.id, queued.turnId), value => value.turnState === "completed");
+      assert.equal((await engine.observe(opened.id, first.turnId)).turnState, "cancelled");
+      assert.deepEqual(sent, ["keep this"]);
+      assert.deepEqual(peer.requests.map(([method]) => method), ["initialize", "thread/start", "turn/start"]);
+    } finally {
+      hold.resolve();
+      await engine.close();
+    }
+  });
+}
+
 test("a Codex that never started says why in the person's terms; a host's own refusal stays as it is", async () => {
   const timingOut = createCodexDriver({ launch: async () => ({}), createClient: options => ({
     async request() { throw Object.assign(new Error("Harness request outcome is unknown"), { code: "DRIVER_TIMEOUT" }); },

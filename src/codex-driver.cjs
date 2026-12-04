@@ -305,7 +305,17 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
     capabilities: Object.freeze({ sandbox: [...SANDBOXES], interactiveApprovals: true, interactiveInput: true, steering: true, resumeAfterRestart: true, productionReady: false }),
     async run({ session, turn: localTurn, signal, emitText, emitItem = async () => {}, requestApproval = async () => ({ decision: "decline" }),
       requestInput = async () => ({ action: "decline" }), setProviderRef }) {
-      const state = await connection({ ...session, setProviderRef });
+      if (signal.aborted) return;
+      const stopped = Promise.withResolvers();
+      const stopWaiting = () => stopped.resolve();
+      signal.addEventListener("abort", stopWaiting, { once: true });
+      let state;
+      try {
+        // An unsent turn does not own the session's shared startup.
+        state = await Promise.race([connection({ ...session, setProviderRef }), stopped.promise]);
+      } finally {
+        signal.removeEventListener("abort", stopWaiting);
+      }
       if (signal.aborted) return;
       if (state.turn) throw failure("SESSION_BUSY", "Harness already has an active turn");
       let resolve, reject;
@@ -360,11 +370,8 @@ function createCodexDriver({ launch, model, createClient = createJsonLineClient,
         clientUserMessageId: clientMessageId ?? null, input: [{ type: "text", text: prompt, text_elements: [] }] });
       if (response?.turnId && response.turnId !== state.turn?.providerId) throw failure("INVALID_PROTOCOL", "Harness steered a different turn");
     },
-    async cancel({ sessionId, turnId }) {
-      const state = await connections.get(sessionId)?.catch(() => null);
-      if (!state || state.turn?.localId !== turnId) return;
-      // The engine has already aborted the turn's signal, which interrupts it.
-    },
+    // The engine aborts the owning turn's signal before calling cancel.
+    async cancel() {},
     /**
      * Starts the session's Codex and opens its thread now, before its first turn needs them: the
      * host calls this when a chat is about to be used (a new chat opened, typing in one), so the
