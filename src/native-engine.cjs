@@ -7,6 +7,7 @@ const { createTurnOutput } = require("./turn-output.cjs");
 
 const failure = (code, message) => Object.assign(new Error(message), { code });
 const DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
+const STORE_BACKOFF_MS = 25;
 // What a failed turn says. A driver or host marks an error `readable` when its message is written
 // for the person ("Codex didn't start within 3 minutes", "CPA isn't running"); anything else keeps
 // the generic line, since protocol messages ("Harness request outcome is unknown") say nothing useful.
@@ -57,7 +58,7 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
   // Live approval waiters, keyed by session and request. Only the turn that
   // asked can be answered; a decision for anything else is reported stale.
   const decisions = new Map();
-  let closed = false, shuttingDown = null;
+  let closed = false, shuttingDown = null, storeWakeup = null;
 
   function checkOpen() { if (closed) throw failure("ENGINE_CLOSED", "Native engine is closed"); }
   function notify(id) { for (const listener of listeners) { try { listener({ sessionId: id }); } catch {} } }
@@ -65,7 +66,7 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
     for (const id of waiting) if (!active.has(id)) return id;
   }
   function dispatch() {
-    if (closed) return;
+    if (closed || storeWakeup !== null) return;
     while (active.size < maxActiveSessions && waiting.size) {
       const id = nextWaitingSession();
       if (id === undefined) break;
@@ -82,12 +83,32 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
     }
   }
   function schedule(id) { if (!closed) { waiting.add(id); dispatch(); } }
+
+  // STORE_BUSY here means the bounded client rejected the request before
+  // posting to the worker. Only pre-claim operations are retried; the outcome
+  // of a request the worker or driver may have received is never assumed.
+  async function beforeClaim(operation, id, signal) {
+    try { return await store.call(operation, { id }); }
+    catch (error) {
+      if (error?.code !== "STORE_BUSY") throw error;
+      if (closed || signal.aborted) return null;
+      waiting.delete(id);
+      waiting.add(id);
+      storeWakeup ??= setTimeout(() => {
+        storeWakeup = null;
+        dispatch();
+      }, STORE_BACKOFF_MS);
+      return null;
+    }
+  }
   async function runSession(id, slot) {
-    const session = publicSession(await store.call("get", { id }));
+    const saved = await beforeClaim("get", id, slot.controller.signal);
+    if (!saved) return;
+    const session = publicSession(saved);
     const driver = available.get(session.harness);
     if (!driver) return;
     while (!closed && !slot.controller.signal.aborted) {
-      const accepted = await store.call("claim", { id });
+      const accepted = await beforeClaim("claim", id, slot.controller.signal);
       if (!accepted) return;
       slot.turn = accepted;
       notify(id);
@@ -382,6 +403,7 @@ async function createNativeEngine({ dataRoot, drivers = {}, queueCapacity = 32, 
     close() {
       if (shuttingDown) return shuttingDown;
       closed = true; waiting.clear(); listeners.clear();
+      clearTimeout(storeWakeup); storeWakeup = null;
       shuttingDown = (async () => {
         const cancellations = [];
         for (const [id, slot] of active) {
