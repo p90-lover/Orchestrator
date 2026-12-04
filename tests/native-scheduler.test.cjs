@@ -64,47 +64,53 @@ test("a backlogged session yields to waiting peers after settling one turn", asy
   } finally { release.resolve(); await f.close(); }
 });
 
-test("24 engine slots serve 64 sessions while a tool approval remains pending", async () => {
-  const capacity = 24, count = 64, release = Promise.withResolvers();
-  const starts = new Map(), active = new Set();
-  let peak = 0, decision;
-  const f = await fixture(capacity, async ({ session, turn, requestApproval, emitText }) => {
-    starts.set(session.id, (starts.get(session.id) || 0) + 1);
-    assert.ok(!active.has(session.id), "a session must not run twice");
-    active.add(session.id);
-    peak = Math.max(peak, active.size);
+for (const holdApproval of [false, true]) {
+  const label = holdApproval ? "while a tool approval remains pending" : "with all slots runnable";
+  test(`30 engine slots serve 64 sessions ${label}`, async () => {
+    const capacity = 30, count = 64, release = Promise.withResolvers();
+    const starts = new Map(), active = new Set();
+    let peak = 0, decision;
+    const f = await fixture(capacity, async ({ session, turn, requestApproval, emitText }) => {
+      starts.set(session.id, (starts.get(session.id) || 0) + 1);
+      assert.ok(!active.has(session.id), "a session must not run twice");
+      active.add(session.id);
+      peak = Math.max(peak, active.size);
+      try {
+        if (turn.prompt === "needs approval") {
+          decision = await requestApproval({ requestId: "approval-1", kind: "command", title: "Fixture approval" });
+        } else {
+          await release.promise;
+          await emitText(turn.prompt);
+        }
+      } finally { active.delete(session.id); }
+    });
+    const { engine } = f;
     try {
-      if (turn.prompt === "needs approval") {
-        decision = await requestApproval({ requestId: "approval-1", kind: "command", title: "Fixture approval" });
-      } else {
-        await release.promise;
-        await emitText(turn.prompt);
+      const sessions = await Promise.all(Array.from({ length: count }, () => f.create()));
+      const held = holdApproval ? sessions.shift() : null;
+      const blocked = held ? await engine.send(held.id, "needs approval", "blocked") : null;
+      if (held) await until(() => engine.observe(held.id, blocked.turnId), value => value.needsInput);
+      const sent = await Promise.all(sessions.map((session, index) => engine.send(session.id, `peer-${index}`, "test")));
+      await until(() => active.size === capacity);
+      assert.equal(starts.size, capacity, "excess work must remain queued");
+      release.resolve();
+      const status = await until(() => Promise.all(sessions.map((session, index) => engine.observe(session.id, sent[index].turnId))),
+        values => values.every(value => value.turnState === "completed"));
+      assert.deepEqual(status.map(value => value.answer), sessions.map((_, index) => `peer-${index}`));
+      assert.equal(starts.size, count);
+      assert.ok([...starts.values()].every(calls => calls === 1));
+      assert.equal(peak, capacity);
+      if (held) {
+        assert.equal((await engine.observe(held.id, blocked.turnId)).pendingApprovals, 1);
+        assert.equal(decision, undefined, "other completions cannot imply approval");
+        const resolved = await engine.resolveApproval(held.id, "approval-1", { decision: "decline" });
+        assert.equal(resolved.delivered, true);
+        await until(() => engine.observe(held.id, blocked.turnId), value => value.turnState === "completed");
+        assert.deepEqual(decision, { decision: "decline", rationale: "" });
       }
-    } finally { active.delete(session.id); }
+    } finally { release.resolve(); await f.close(); }
   });
-  const { engine } = f;
-  try {
-    const [held, ...peers] = await Promise.all(Array.from({ length: count }, () => f.create()));
-    const blocked = await engine.send(held.id, "needs approval", "blocked");
-    await until(() => engine.observe(held.id, blocked.turnId), value => value.needsInput);
-    const sent = await Promise.all(peers.map((session, index) => engine.send(session.id, `peer-${index}`, "test")));
-    await until(() => active.size === capacity);
-    assert.equal(starts.size, capacity);
-    release.resolve();
-    const status = await until(() => Promise.all(peers.map((session, index) => engine.observe(session.id, sent[index].turnId))),
-      values => values.every(value => value.turnState === "completed"));
-    assert.deepEqual(status.map(value => value.answer), peers.map((_, index) => `peer-${index}`));
-    assert.equal((await engine.observe(held.id, blocked.turnId)).pendingApprovals, 1);
-    assert.equal(decision, undefined, "other completions cannot imply approval");
-    assert.equal(starts.size, count);
-    assert.ok([...starts.values()].every(calls => calls === 1));
-    assert.equal(peak, capacity);
-    const resolved = await engine.resolveApproval(held.id, "approval-1", { decision: "decline" });
-    assert.equal(resolved.delivered, true);
-    await until(() => engine.observe(held.id, blocked.turnId), value => value.turnState === "completed");
-    assert.deepEqual(decision, { decision: "decline", rationale: "" });
-  } finally { release.resolve(); await f.close(); }
-});
+}
 
 test("an uncertain turn never retries and does not stop other sessions from progressing", async () => {
   const release = Promise.withResolvers(), started = [];
