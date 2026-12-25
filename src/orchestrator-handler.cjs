@@ -1,10 +1,10 @@
 "use strict";
 
-const HANDLER_VERSION = "0.1.0";
-const CONTRACT_VERSION = 1;
+const HANDLER_VERSION = "0.2.0";
+const CONTRACT_VERSION = 2;
 const RUNTIME_METHODS = Object.freeze([
   "call", "start", "stop", "show", "hide", "snapshot",
-  "survivingChatHosts", "endChatHosts", "aoShimFolder",
+  "survivingChatHosts", "endChatHosts", "aoShimFolder", "verifiedProgram", "openTerminalLink",
 ]);
 const HARNESS_METHODS = Object.freeze([
   "watch", "catalog", "models", "spawn", "recover", "observe", "continuable",
@@ -12,7 +12,6 @@ const HARNESS_METHODS = Object.freeze([
   "quietWorkingChatSessions", "staleSessions", "send", "steer", "kill",
   "sessionWorkspace", "anySessionWorking", "warmSessions", "resolveInput",
   "resolveApproval", "timeline", "compact", "compactionStatus", "interrupt",
-  "openTerminal", "openSshTerminal", "closeTerminal",
 ]);
 
 // Shape compatibility is not proof of an engine's behavioral compatibility.
