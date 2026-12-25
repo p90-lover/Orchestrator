@@ -31,13 +31,15 @@ Some extensions could be proposed upstream. Until actually available and behavio
 ## Responsibility boundaries
 
 1. **Coding Tools host:** visible UI, tasks, teams, goals, schedules, provider-account selection, per-chat authorization, tool grants, workspace policy, packaging and upgrade consent.
-2. **Orchestrator handler:** stable app-facing operations and normalized events. One bound engine per handler; no implicit fallback, mutation retries or approval escalation. Current implementation is the transparent version-1 boundary.
+2. **Orchestrator handler:** stable app-facing operations and normalized events. One bound engine per handler; no implicit fallback, mutation retries or approval escalation. Current implementation is the transparent version-2 boundary.
 3. **Engine driver:** translate handler operations to an engine's protocol. Legacy AO uses its existing adapter. Future native drivers use documented harness protocols rather than patching harness source.
 4. **Native coordinator (future):** durable command acceptance, session/turn state, event journal, scheduling and recovery. It must not duplicate task/team product policy.
 5. **Process supervisor (future):** owned process handles, isolated child environment, session-scoped tool credentials, bounded stop and recovery. It must not infer ownership from a reused PID.
 6. **Event/storage layer (future):** bounded projections and maintenance. Exactly one authority for each session/turn; never let both AO and the new engine write the same live store.
 
-The legacy runtime surface includes `show`, `hide`, `call` and `aoShimFolder` because existing consumers require them. These are compatibility obligations, not a claim of a clean final domain API. A later contract version should split display integration and tool-runtime discovery only with a host migration. Do not silently drop these methods in version 1.
+The legacy runtime surface includes `show`, `hide`, `call` and `aoShimFolder` because existing consumers require them. These are compatibility obligations, not a claim of a clean final domain API. A later contract version should split display integration and tool-runtime discovery only with a host migration. Do not silently drop these methods.
+
+Version 2 (December 2026) took `openTerminal`, `openSshTerminal` and `closeTerminal` out and added `verifiedProgram` and `openTerminalLink`: Coding Agent runs the unmodified Agent Orchestrator, whose daemon has no SSH terminals, and opens its terminals itself. Coding Tools stays on version 1 with its pinned copy.
 
 ## Native engine rules
 

@@ -18,7 +18,7 @@ const handler = createOrchestratorHandler({ runtime: existingAoAdapter });
 const sessionId = await handler.harness.spawn(launchOptions);
 ```
 
-The runtime must implement all 9 runtime methods and all 28 harness methods (Coding Tools added `openSshTerminal` in its SSH hosts release). Construction checks method availability before invoking anything. Forwarding preserves argument objects, receivers, exact return values, promises, synchronous errors and subscription cancellation functions. A handler is bound to one runtime; it never retries, replays, changes approval decisions or silently switches engines.
+The runtime must implement all 11 runtime methods and all 25 harness methods. Contract version 2 took the three terminal methods out: the app opens its own terminals, for which the runtime names its program (`verifiedProgram`) and opens a clicked link (`openTerminalLink`). A host on version 1 keeps its pinned copy. Construction checks method availability before invoking anything. Forwarding preserves argument objects, receivers, exact return values, promises, synchronous errors and subscription cancellation functions. A handler is bound to one runtime; it never retries, replays, changes approval decisions or silently switches engines.
 
 `inspectRuntime()` reports **shape compatibility only**. A compatible shape is not behavioral certification. See the explicit release gates before using a different engine.
 
